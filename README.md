@@ -1,6 +1,6 @@
 # Label Snip
 
-Chrome extension that trims a shipping label PDF (a 4×6 label on a letter or A4 page) down to a print-ready 4×6 PDF. Built for Vinted, works on any site whose label is a single picture on the page. Everything runs on your computer.
+Chrome extension that trims a shipping label PDF (a 4×6 label on a letter or A4 page) down to a print-ready 4×6 PDF. Built for Vinted; also works on eBay return labels and any label that's either a single picture on the page or a 4×6 drawn as text and lines. Works on websites and on PDFs saved to your computer. Everything runs on your computer.
 
 ## Install
 
@@ -30,17 +30,24 @@ Chrome remembers the OK. To see or remove approved sites: `chrome://extensions` 
 
 If the site only shows the label when you're signed in, that works too: Label Snip uses your existing login.
 
+### PDFs saved on your computer
+
+Open the downloaded PDF in Chrome (the address starts with `C:/` or `file:///`) and click the icon. Chrome keeps file access off for every extension, so the first time Label Snip offers two ways in:
+
+- **Open Label Snip settings** → turn on **Allow access to file URLs** → click the icon on the label tab again. One-time; after that local PDFs work in one click.
+- Or **pick the file** in the box shown, without changing any setting.
+
 ## What it can't do (yet)
 
-- Labels drawn as text and lines instead of one picture → "Couldn't find a label in this PDF."
+- Labels drawn as text and lines that aren't packaged as one 4×6 block → "Couldn't find a label in this PDF."
 - Labels the site builds inside the browser (the tab address starts with `blob:`) → "Label Snip can't read this tab."
 - Pages served over plain `http://` → "Label Snip only reads secure (https) pages."
 
 ## How it works
 
 - `background.js`: on icon click, opens `crop.html` with the clicked tab's address.
-- `crop.js`: asks for the site's OK if needed, downloads the PDF (with your login cookies), calls `labelcrop.js`, shows the result in Chrome's PDF viewer.
-- `labelcrop.js`: finds the largest image on each page (the label), shrinks the page boxes to it, turns it upright if it's sideways, and drops pages with no label. The label image isn't re-rendered, so barcodes stay sharp.
+- `crop.js`: for websites, asks for the site's OK if needed and downloads the PDF (with your login cookies); for local files, reads the file (needs Chrome's file-access switch, or you pick the file). Then calls `labelcrop.js` and shows the result in Chrome's PDF viewer.
+- `labelcrop.js`: on each page, finds the label: a picture at least 3 inches across, else a 4×6-sized form XObject (how eBay/Pitney Bowes package vector labels), else the largest picture over 1 inch. Shrinks the page boxes to it, turns it upright using the direction it was drawn, and drops pages with no label (like packing slips). Nothing is re-rendered, so barcodes stay sharp.
 - `lib/pdf-lib.js`: [pdf-lib](https://pdf-lib.js.org) 1.17.1 (MIT), unminified so it's easy to read.
 
 Vinted's label host (`svc-shipping-labels.s3.eu-central-1.amazonaws.com`) is approved from install, so Vinted never shows the Allow step.

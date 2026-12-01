@@ -113,6 +113,52 @@ test('finds a label nested inside a form XObject', async () => {
   await checkOutput(pdfBytes, { x: 100, y: 80, width: 288, height: 432 });
 });
 
+async function vectorLabel(size = [288, 432]) {
+  const inner = await PDFDocument.create();
+  const font = await inner.embedFont(StandardFonts.Helvetica);
+  const p = inner.addPage(size);
+  p.drawRectangle({ x: 4, y: 4, width: size[0] - 8, height: size[1] - 8, borderWidth: 1 });
+  p.drawText('USPS GROUND ADVANTAGE', { x: 20, y: size[1] - 40, font, size: 14 });
+  return reload(inner);
+}
+
+test('finds a 4x6 label drawn as text and lines (eBay / Pitney Bowes)', async () => {
+  const inner = await vectorLabel();
+  const doc = await PDFDocument.create();
+  const font = await doc.embedFont(StandardFonts.Helvetica);
+  const page = doc.addPage([612, 792]);
+  const [embedded] = await doc.embedPdf(await inner.save());
+  // Sideways like eBay's: rotating -90° about (90, 734) puts it at x 90..522, y 446..734.
+  page.drawPage(embedded, { x: 90, y: 734, rotate: degrees(-90) });
+  doc.addPage([612, 792]).drawText('Packing slip', { x: 50, y: 700, font });
+
+  const { pdfBytes, labels } = await cropLabelPdf(await doc.save());
+  assert.equal(labels.length, 1);
+  // Its top faces right on the page, so turning it 270° clockwise stands it up.
+  await checkOutput(pdfBytes, { x: 90, y: 446, width: 432, height: 288 }, 270);
+});
+
+test('prefers a 4x6 vector label over a QR code drawn on it', async () => {
+  const inner = await vectorLabel();
+  const doc = await PDFDocument.create();
+  const page = doc.addPage(LETTER_LANDSCAPE);
+  const [embedded] = await doc.embedPdf(await inner.save());
+  page.drawPage(embedded, { x: 100, y: 80 });
+  page.drawImage(await doc.embedPng(makePng(10, 10)), { x: 120, y: 100, width: 100, height: 100 });
+
+  const { pdfBytes } = await cropLabelPdf(await doc.save());
+  await checkOutput(pdfBytes, { x: 100, y: 80, width: 288, height: 432 });
+});
+
+test('does not treat a full-page form as a label', async () => {
+  const inner = await vectorLabel([612, 792]);
+  const doc = await PDFDocument.create();
+  const [embedded] = await doc.embedPdf(await inner.save());
+  doc.addPage([612, 792]).drawPage(embedded, { x: 0, y: 0 });
+
+  await assert.rejects(cropLabelPdf(await doc.save()), LabelNotFoundError);
+});
+
 test('drops pages that have no label', async () => {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
@@ -123,7 +169,7 @@ test('drops pages that have no label', async () => {
   await checkOutput(pdfBytes, VINTED_BOX);
 });
 
-test('throws LabelNotFoundError when there is no label image', async () => {
+test('throws LabelNotFoundError when there is no label', async () => {
   const doc = await PDFDocument.create();
   const font = await doc.embedFont(StandardFonts.Helvetica);
   doc.addPage(LETTER_LANDSCAPE).drawText('Not a label', { x: 50, y: 500, font });

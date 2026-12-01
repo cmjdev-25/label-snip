@@ -1,6 +1,6 @@
-// Downloads the label PDF from the clicked tab, trims it to 4x6, then shows
-// the result in Chrome's PDF viewer. The first time a site is used, it asks
-// for the site's OK (Chrome remembers it).
+// Reads the label PDF from the clicked tab (a website or a file on this
+// computer), trims it to 4x6, then shows the result in Chrome's PDF viewer.
+// The first time a site is used, it asks for the site's OK (Chrome remembers it).
 
 class FriendlyError extends Error {
   constructor(title, detail) {
@@ -11,7 +11,7 @@ class FriendlyError extends Error {
 
 const OPEN_LABEL_HINT = 'Open the shipping label PDF, then click the Label Snip icon while that tab is showing.';
 
-function render(title, { detail, technical, isError = false, button } = {}) {
+function render(title, { detail, technical, isError = false, button, filePicker } = {}) {
   const main = document.getElementById('status');
   main.replaceChildren();
   const h1 = document.createElement('h1');
@@ -37,6 +37,17 @@ function render(title, { detail, technical, isError = false, button } = {}) {
     main.append(btn);
     btn.focus();
   }
+  if (filePicker) {
+    const label = document.createElement('label');
+    label.className = 'picker';
+    label.textContent = filePicker.label + ' ';
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'application/pdf,.pdf';
+    input.addEventListener('change', () => input.files[0] && filePicker.onPick(input.files[0]), { once: true });
+    label.append(input);
+    main.append(label);
+  }
   document.title = 'Label Snip: ' + title;
 }
 
@@ -60,7 +71,7 @@ function readSource() {
       "This tab's address starts with http://, so Label Snip won't download from it."
     );
   }
-  if (url.protocol !== 'https:') {
+  if (url.protocol !== 'https:' && url.protocol !== 'file:') {
     throw new FriendlyError("This tab isn't a label PDF.", OPEN_LABEL_HINT);
   }
   return url;
@@ -121,10 +132,59 @@ async function downloadLabel(url) {
   return new Uint8Array(await res.arrayBuffer());
 }
 
+// Files on this computer need Chrome's "Allow access to file URLs" switch,
+// which only you can turn on. Until then, offer to pick the file instead.
+async function readLocalFile(url) {
+  if (await chrome.extension.isAllowedFileSchemeAccess()) return readFileUrl(url);
+
+  const name = decodeURIComponent(url.pathname.split('/').pop() || 'the label PDF');
+  return new Promise((resolve, reject) => {
+    render('Label Snip needs your OK to open files on this computer.', {
+      detail: 'Chrome keeps this off for every extension. On the settings page, turn on “Allow access to file URLs”, then click the Label Snip icon on the label tab again. Or pick the file below.',
+      button: {
+        label: 'Open Label Snip settings',
+        onClick: () => chrome.tabs.create({ url: 'chrome://extensions/?id=' + chrome.runtime.id }),
+      },
+      filePicker: {
+        label: `Pick ${name}:`,
+        onPick: (file) => {
+          render('Snipping label…');
+          file.arrayBuffer().then((buf) => resolve(new Uint8Array(buf)), reject);
+        },
+      },
+    });
+  });
+}
+
+// fetch() can't read file:// URLs, but XMLHttpRequest can once file access is on.
+function readFileUrl(url) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('GET', url.href);
+    xhr.responseType = 'arraybuffer';
+    xhr.onload = () => {
+      if (xhr.response && xhr.response.byteLength) resolve(new Uint8Array(xhr.response));
+      else reject(fileMissing());
+    };
+    xhr.onerror = () => reject(fileMissing());
+    xhr.send();
+  });
+}
+
+const fileMissing = () => new FriendlyError(
+  "Couldn't open the label file.",
+  'It may have been moved or deleted. Open it again, then click the Label Snip icon.'
+);
+
+async function readLabel(url) {
+  if (url.protocol === 'file:') return readLocalFile(url);
+  await ensureSiteAccess(url);
+  return downloadLabel(url);
+}
+
 async function run() {
   const url = readSource();
-  await ensureSiteAccess(url);
-  const bytes = await downloadLabel(url);
+  const bytes = await readLabel(url);
 
   let result;
   try {
@@ -136,7 +196,7 @@ async function run() {
     if (err instanceof LabelCrop.LabelNotFoundError) {
       throw new FriendlyError(
         "Couldn't find a label in this PDF.",
-        'Label Snip works with labels that are a single picture on the page, like Vinted’s. This one is drawn differently.'
+        'Label Snip works with labels that are a single picture on the page (like Vinted’s) or a 4x6 drawn as text and lines (like eBay’s). This one is drawn differently.'
       );
     }
     throw err;

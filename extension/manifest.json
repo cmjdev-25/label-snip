@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Label Snip",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Trims shipping label PDFs to a print-ready 4x6. Runs entirely on your computer.",
   "homepage_url": "https://github.com/cmjdev-25/label-snip",
   "action": {
@@ -23,7 +23,8 @@
   },
   "permissions": ["activeTab"],
   "host_permissions": [
-    "https://svc-shipping-labels.s3.eu-central-1.amazonaws.com/*"
+    "https://svc-shipping-labels.s3.eu-central-1.amazonaws.com/*",
+    "file:///*"
   ],
   "optional_host_permissions": [
     "https://*/*"

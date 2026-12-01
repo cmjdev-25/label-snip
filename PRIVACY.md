@@ -34,6 +34,7 @@ When it downloads the PDF, Chrome sends your existing cookies for that site alon
 - **activeTab:** lets Label Snip see the address of the tab you clicked, only at the moment you click.
 - **Access to Vinted's label host** (`svc-shipping-labels.s3.eu-central-1.amazonaws.com`): so Vinted labels work without an extra prompt.
 - **Optional access to other https sites:** requested one site at a time, only after you click **Allow**, so labels from other sites can be downloaded.
+- **Files on your computer** (`file:///*`): only works if you turn on Chrome's **Allow access to file URLs** for Label Snip. Used only to read the label PDF in the tab you clicked.
 
 ## Use of data
 

@@ -1,8 +1,9 @@
 /*
  * Label Snip: finds the shipping label on each PDF page and trims the page to it.
  *
- * The label is the largest image drawn on the page. Only the page boxes change,
- * so the label itself is never re-rendered or recompressed and barcodes stay sharp.
+ * The label is the largest image drawn on the page or, for labels drawn as text
+ * and lines (eBay, Pitney Bowes), a 4x6-sized form XObject. Only the page boxes
+ * change, so the label itself is never re-rendered and barcodes stay sharp.
  *
  * Works in the browser (sets self.LabelCrop) and in Node (exports a factory that
  * takes the pdf-lib module) so the same code runs in the extension and the tests.
@@ -16,6 +17,10 @@
     const IDENTITY = [1, 0, 0, 1, 0, 0];
     const MAX_FORM_DEPTH = 5;
     const MIN_LABEL_SIDE = 72; // 1 inch; smaller images are logos or QR codes, not labels
+    const FULL_LABEL_SIDE = 216; // 3 inches; an image this big is the label itself, not a code on it
+    // A vector label is a form XObject sized like a 4x6 (short side 3.5-4.5in, long side 5-7in).
+    const FORM_SHORT = [252, 324];
+    const FORM_LONG = [360, 504];
     const NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)$/;
 
     const NAME = {
@@ -25,6 +30,7 @@
       Image: PDFName.of('Image'),
       Form: PDFName.of('Form'),
       Matrix: PDFName.of('Matrix'),
+      BBox: PDFName.of('BBox'),
       Resources: PDFName.of('Resources'),
     };
 
@@ -128,14 +134,18 @@
       ];
     }
 
-    // Images are drawn into the unit square, so their placement is the CTM applied to it.
-    function boundsOfUnitSquare(m) {
-      const xs = [m[4], m[0] + m[4], m[2] + m[4], m[0] + m[2] + m[4]];
-      const ys = [m[5], m[1] + m[5], m[3] + m[5], m[1] + m[3] + m[5]];
+    // Bounds of the rectangle [x0 y0 x1 y1] after applying matrix m.
+    function boundsOfRect(m, [x0, y0, x1, y1]) {
+      const corners = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]];
+      const xs = corners.map(([px, py]) => m[0] * px + m[2] * py + m[4]);
+      const ys = corners.map(([px, py]) => m[1] * px + m[3] * py + m[5]);
       const x = Math.min(...xs);
       const y = Math.min(...ys);
       return { x, y, width: Math.max(...xs) - x, height: Math.max(...ys) - y };
     }
+
+    // Images are drawn into the unit square, so their placement is the CTM applied to it.
+    const boundsOfUnitSquare = (m) => boundsOfRect(m, [0, 0, 1, 1]);
 
     function intersect(a, b) {
       const x = Math.max(a.x, b.x);
@@ -171,17 +181,21 @@
       return out;
     }
 
-    function readMatrix(context, dict) {
-      const arr = lookupAs(context, dict.get(NAME.Matrix), PDFArray);
-      if (!arr) return IDENTITY;
-      const m = arr.asArray().map((v) => {
+    function readNumbers(context, dict, key, length) {
+      const arr = lookupAs(context, dict.get(key), PDFArray);
+      if (!arr) return null;
+      const nums = arr.asArray().map((v) => {
         const num = lookupAs(context, v, PDFNumber);
         return num ? num.asNumber() : NaN;
       });
-      return m.length === 6 && m.every(Number.isFinite) ? m : IDENTITY;
+      return nums.length === length && nums.every(Number.isFinite) ? nums : null;
     }
 
-    // Walks a content stream tracking the transform, and records where each image lands.
+    const readMatrix = (context, dict) => readNumbers(context, dict, NAME.Matrix, 6) || IDENTITY;
+
+    // Walks a content stream tracking the transform, and records where each image
+    // and form lands as { kind: 'image' | 'form', x, y, width, height, up }, where
+    // up is the page direction its top faces (the transform's y axis).
     function collectImages(context, bytes, resources, ctm, found, depth) {
       const saved = [];
       let operands = [];
@@ -209,28 +223,72 @@
 
       const subtype = xobject.dict.get(NAME.Subtype);
       if (subtype === NAME.Image) {
-        found.push(boundsOfUnitSquare(ctm));
+        found.push({ kind: 'image', up: [ctm[2], ctm[3]], ...boundsOfUnitSquare(ctm) });
       } else if (subtype === NAME.Form && depth < MAX_FORM_DEPTH) {
         const formCtm = multiply(readMatrix(context, xobject.dict), ctm);
+        const bbox = readNumbers(context, xobject.dict, NAME.BBox, 4);
+        if (bbox) found.push({ kind: 'form', up: [formCtm[2], formCtm[3]], ...boundsOfRect(formCtm, bbox) });
         const formResources = lookupAs(context, xobject.dict.get(NAME.Resources), PDFDict) || resources;
         collectImages(context, streamBytes(xobject), formResources, formCtm, found, depth + 1);
       }
     }
 
-    // Returns the label's box in page coordinates, or null if the page has no label.
-    function findLabelBox(page) {
+    const between = (v, [lo, hi]) => v >= lo && v <= hi;
+    const isLabelSized = (r) =>
+      between(Math.min(r.width, r.height), FORM_SHORT) && between(Math.max(r.width, r.height), FORM_LONG);
+    const minSide = (r) => Math.min(r.width, r.height);
+
+    function largest(rects) {
+      let best = null;
+      for (const r of rects) if (!best || r.width * r.height > best.width * best.height) best = r;
+      return best;
+    }
+
+    // Finds the label on a page: { box, up } in page coordinates, or null.
+    // Order: a big picture (the label itself), then a 4x6 vector form, then any picture over 1 inch.
+    function findLabel(page) {
       const context = page.doc.context;
-      const images = [];
-      collectImages(context, pageContentBytes(page), page.node.Resources(), IDENTITY, images, 0);
+      const found = [];
+      collectImages(context, pageContentBytes(page), page.node.Resources(), IDENTITY, found, 0);
 
       const media = page.getMediaBox();
-      let best = null;
-      for (const rect of images) {
-        const visible = intersect(rect, media);
-        if (visible && (!best || visible.width * visible.height > best.width * best.height)) best = visible;
-      }
-      if (!best || best.width < MIN_LABEL_SIDE || best.height < MIN_LABEL_SIDE) return null;
-      return { x: round(best.x), y: round(best.y), width: round(best.width), height: round(best.height) };
+      const visible = found
+        .map((f) => { const r = intersect(f, media); return r && { kind: f.kind, up: f.up, ...r }; })
+        .filter(Boolean);
+      const images = visible.filter((r) => r.kind === 'image');
+      const forms = visible.filter((r) => r.kind === 'form' && isLabelSized(r));
+
+      const bigImage = largest(images);
+      const best =
+        (bigImage && minSide(bigImage) >= FULL_LABEL_SIDE && bigImage) ||
+        largest(forms) ||
+        (bigImage && minSide(bigImage) >= MIN_LABEL_SIDE && bigImage);
+      if (!best) return null;
+      return {
+        box: { x: round(best.x), y: round(best.y), width: round(best.width), height: round(best.height) },
+        up: best.up,
+      };
+    }
+
+    // Returns the label's box in page coordinates, or null if the page has no label.
+    function findLabelBox(page) {
+      const label = findLabel(page);
+      return label && label.box;
+    }
+
+    // Page /Rotate (clockwise) that shows the label upright. If the label is drawn
+    // sideways, its up direction says which way to turn; otherwise (e.g. the
+    // picture's pixels themselves are sideways) fall back to a quarter turn.
+    function uprightRotation(page, box, up) {
+      const rotation = ((page.getRotation().angle % 360) + 360) % 360;
+      const [ux, uy] = up;
+      if (Math.abs(ux) > Math.abs(uy) * 10) return ux > 0 ? 270 : 90;
+      if (Math.abs(uy) > Math.abs(ux) * 10 && box.width <= box.height) return uy > 0 ? 0 : 180;
+
+      const sideways = rotation % 180 !== 0;
+      const shownWidth = sideways ? box.height : box.width;
+      const shownHeight = sideways ? box.width : box.height;
+      return shownWidth > shownHeight ? (rotation + 90) % 360 : rotation;
     }
 
     // Takes the label PDF bytes and returns a PDF with one page per label, each
@@ -239,7 +297,7 @@
       if (!looksLikePdf(bytes)) throw new NotAPdfError();
       const doc = await PDFDocument.load(bytes, { updateMetadata: false });
       const pages = doc.getPages();
-      const labels = pages.map((page) => findLabelBox(page));
+      const labels = pages.map((page) => findLabel(page));
       if (!labels.some(Boolean)) throw new LabelNotFoundError();
 
       for (let i = pages.length - 1; i >= 0; i--) {
@@ -248,19 +306,15 @@
 
       const results = [];
       pages.forEach((page, i) => {
-        const box = labels[i];
-        if (!box) return;
+        if (!labels[i]) return;
+        const { box, up } = labels[i];
         page.setMediaBox(box.x, box.y, box.width, box.height);
         page.setCropBox(box.x, box.y, box.width, box.height);
         page.setBleedBox(box.x, box.y, box.width, box.height);
         page.setTrimBox(box.x, box.y, box.width, box.height);
         page.setArtBox(box.x, box.y, box.width, box.height);
 
-        const rotation = ((page.getRotation().angle % 360) + 360) % 360;
-        const sideways = rotation % 180 !== 0;
-        const shownWidth = sideways ? box.height : box.width;
-        const shownHeight = sideways ? box.width : box.height;
-        if (shownWidth > shownHeight) page.setRotation(degrees((rotation + 90) % 360));
+        page.setRotation(degrees(uprightRotation(page, box, up)));
 
         results.push({ ...box, widthIn: round(box.width / 72), heightIn: round(box.height / 72) });
       });
